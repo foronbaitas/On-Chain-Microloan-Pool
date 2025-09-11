@@ -7,6 +7,12 @@
 (define-constant ERR-INVALID-AMOUNT (err u105))
 (define-constant ERR-ALREADY-EXISTS (err u106))
 
+(define-constant ERR-INSURANCE-NOT-FOUND (err u107))
+(define-constant ERR-INSUFFICIENT-INSURANCE (err u108))
+
+(define-data-var total-insurance-pool uint u0)
+(define-data-var insurance-premium-rate uint u200)
+
 (define-data-var total-pool-balance uint u0)
 (define-data-var next-loan-id uint u1)
 (define-data-var platform-fee uint u50)
@@ -223,4 +229,93 @@
 
 (define-private (max (a uint) (b uint))
   (if (> a b) a b)
+)
+
+
+
+(define-map insurance-contributions principal uint)
+(define-map loan-insurance 
+  uint 
+  { 
+    insured-amount: uint,
+    premium-paid: uint,
+    expiry-block: uint 
+  }
+)
+
+(define-public (contribute-to-insurance (amount uint))
+  (let ((current-contribution (default-to u0 (map-get? insurance-contributions tx-sender))))
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set total-insurance-pool (+ (var-get total-insurance-pool) amount))
+    (map-set insurance-contributions tx-sender (+ current-contribution amount))
+    (ok amount)
+  )
+)
+
+(define-public (withdraw-insurance-contribution (amount uint))
+  (let ((contribution (default-to u0 (map-get? insurance-contributions tx-sender))))
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (>= contribution amount) ERR-INSUFFICIENT-FUNDS)
+    (asserts! (>= (var-get total-insurance-pool) amount) ERR-INSUFFICIENT-FUNDS)
+    (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+    (var-set total-insurance-pool (- (var-get total-insurance-pool) amount))
+    (map-set insurance-contributions tx-sender (- contribution amount))
+    (ok amount)
+  )
+)
+
+(define-public (purchase-loan-insurance (loan-id uint))
+  (let (
+    (loan (unwrap! (map-get? loans loan-id) ERR-LOAN-NOT-FOUND))
+    (premium (/ (* (get amount loan) (var-get insurance-premium-rate)) u10000))
+    (expiry-block (+ (get start-block loan) (get duration-blocks loan)))
+  )
+    (asserts! (is-eq (get borrower loan) tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get repaid loan)) ERR-ALREADY-REPAID)
+    (asserts! (<= premium (var-get total-insurance-pool)) ERR-INSUFFICIENT-INSURANCE)
+    
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    (var-set total-insurance-pool (+ (var-get total-insurance-pool) premium))
+    
+    (map-set loan-insurance loan-id {
+      insured-amount: (get amount loan),
+      premium-paid: premium,
+      expiry-block: expiry-block
+    })
+    (ok premium)
+  )
+)
+
+(define-public (claim-insurance (loan-id uint))
+  (let (
+    (loan (unwrap! (map-get? loans loan-id) ERR-LOAN-NOT-FOUND))
+    (insurance (unwrap! (map-get? loan-insurance loan-id) ERR-INSURANCE-NOT-FOUND))
+  )
+    (asserts! (is-loan-overdue loan-id) ERR-LOAN-OVERDUE)
+    (asserts! (not (get repaid loan)) ERR-ALREADY-REPAID)
+    (asserts! (>= stacks-block-height (get expiry-block insurance)) ERR-LOAN-OVERDUE)
+    
+    (map-set loans loan-id (merge loan { repaid: true }))
+    (try! (as-contract (stx-transfer? (get collateral loan) tx-sender (get borrower loan))))
+    (var-set total-insurance-pool (- (var-get total-insurance-pool) (get insured-amount insurance)))
+    (var-set total-pool-balance (+ (var-get total-pool-balance) (get insured-amount insurance)))
+    (ok (get insured-amount insurance))
+  )
+)
+
+(define-read-only (get-insurance-pool-balance)
+  (var-get total-insurance-pool)
+)
+
+(define-read-only (get-insurance-contribution (user principal))
+  (default-to u0 (map-get? insurance-contributions user))
+)
+
+(define-read-only (get-loan-insurance-details (loan-id uint))
+  (map-get? loan-insurance loan-id)
+)
+
+(define-read-only (calculate-insurance-premium (loan-amount uint))
+  (/ (* loan-amount (var-get insurance-premium-rate)) u10000)
 )
