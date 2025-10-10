@@ -10,6 +10,12 @@
 (define-constant ERR-INSURANCE-NOT-FOUND (err u107))
 (define-constant ERR-INSUFFICIENT-INSURANCE (err u108))
 
+(define-constant ERR-EXTENSION-NOT-ALLOWED (err u109))
+(define-constant ERR-EXTENSION-LIMIT-REACHED (err u110))
+(define-constant EXTENSION-FEE-RATE  u100)
+(define-constant MAX-EXTENSIONS u2)
+(define-constant EXTENSION-DURATION-BLOCKS  u144)
+
 (define-data-var total-insurance-pool uint u0)
 (define-data-var insurance-premium-rate uint u200)
 
@@ -318,4 +324,81 @@
 
 (define-read-only (calculate-insurance-premium (loan-amount uint))
   (/ (* loan-amount (var-get insurance-premium-rate)) u10000)
+)
+
+(define-map loan-extensions
+  uint
+  {
+    extensions-used: uint,
+    total-extension-blocks: uint,
+    total-fees-paid: uint
+  }
+)
+
+(define-public (request-loan-extension (loan-id uint))
+  (let (
+    (loan (unwrap! (map-get? loans loan-id) ERR-LOAN-NOT-FOUND))
+    (extension-data (default-to { extensions-used: u0, total-extension-blocks: u0, total-fees-paid: u0 } 
+                                 (map-get? loan-extensions loan-id)))
+    (extension-fee (/ (* (get amount loan) EXTENSION-FEE-RATE) u10000))
+    (blocks-until-due (- (+ (get start-block loan) (get duration-blocks loan) (get total-extension-blocks extension-data)) 
+                         stacks-block-height))
+  )
+    (asserts! (is-eq (get borrower loan) tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get repaid loan)) ERR-ALREADY-REPAID)
+    (asserts! (< (get extensions-used extension-data) MAX-EXTENSIONS) ERR-EXTENSION-LIMIT-REACHED)
+    (asserts! (<= blocks-until-due u288) ERR-EXTENSION-NOT-ALLOWED)
+    (asserts! (> blocks-until-due u0) ERR-EXTENSION-NOT-ALLOWED)
+    
+    (try! (stx-transfer? extension-fee tx-sender (as-contract tx-sender)))
+    (var-set total-pool-balance (+ (var-get total-pool-balance) extension-fee))
+    
+    (map-set loan-extensions loan-id {
+      extensions-used: (+ (get extensions-used extension-data) u1),
+      total-extension-blocks: (+ (get total-extension-blocks extension-data) EXTENSION-DURATION-BLOCKS),
+      total-fees-paid: (+ (get total-fees-paid extension-data) extension-fee)
+    })
+    
+    (ok { 
+      new-due-block: (+ (get start-block loan) (get duration-blocks loan) 
+                        (+ (get total-extension-blocks extension-data) EXTENSION-DURATION-BLOCKS)),
+      fee-paid: extension-fee,
+      extensions-remaining: (- MAX-EXTENSIONS (+ (get extensions-used extension-data) u1))
+    })
+  )
+)
+
+(define-read-only (get-loan-extension-details (loan-id uint))
+  (map-get? loan-extensions loan-id)
+)
+
+(define-read-only (get-effective-due-block (loan-id uint))
+  (match (map-get? loans loan-id)
+    loan (let (
+      (extension-data (default-to { extensions-used: u0, total-extension-blocks: u0, total-fees-paid: u0 } 
+                                   (map-get? loan-extensions loan-id)))
+    )
+      (+ (get start-block loan) (get duration-blocks loan) (get total-extension-blocks extension-data))
+    )
+    u0
+  )
+)
+
+(define-read-only (can-request-extension (loan-id uint))
+  (match (map-get? loans loan-id)
+    loan (let (
+      (extension-data (default-to { extensions-used: u0, total-extension-blocks: u0, total-fees-paid: u0 } 
+                                   (map-get? loan-extensions loan-id)))
+      (blocks-until-due (- (+ (get start-block loan) (get duration-blocks loan) (get total-extension-blocks extension-data)) 
+                           stacks-block-height))
+    )
+      (and
+        (not (get repaid loan))
+        (< (get extensions-used extension-data) MAX-EXTENSIONS)
+        (<= blocks-until-due u288)
+        (> blocks-until-due u0)
+      )
+    )
+    false
+  )
 )
