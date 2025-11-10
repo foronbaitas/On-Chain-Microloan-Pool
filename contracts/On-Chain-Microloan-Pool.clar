@@ -16,6 +16,12 @@
 (define-constant MAX-EXTENSIONS u2)
 (define-constant EXTENSION-DURATION-BLOCKS  u144)
 
+(define-constant ERR-REFERRAL-CODE-EXISTS (err u111))
+(define-constant ERR-INVALID-REFERRAL-CODE (err u112))
+(define-constant ERR-SELF-REFERRAL (err u113))
+(define-constant ERR-NO-REWARDS (err u114))
+(define-constant REFERRAL-REWARD-RATE u250)
+
 (define-data-var total-insurance-pool uint u0)
 (define-data-var insurance-premium-rate uint u200)
 
@@ -401,4 +407,103 @@
     )
     false
   )
+)
+
+(define-map referral-codes (string-ascii 20) principal)
+(define-map user-referral-code principal (string-ascii 20))
+(define-map referral-rewards principal uint)
+(define-map loan-referrals uint principal)
+(define-map referral-stats principal { total-referrals: uint, successful-referrals: uint })
+
+(define-public (register-referral-code (code (string-ascii 20)))
+  (begin
+    (asserts! (is-none (map-get? referral-codes code)) ERR-REFERRAL-CODE-EXISTS)
+    (asserts! (> (len code) u3) ERR-INVALID-AMOUNT)
+    (map-set referral-codes code tx-sender)
+    (map-set user-referral-code tx-sender code)
+    (map-set referral-stats tx-sender { total-referrals: u0, successful-referrals: u0 })
+    (ok code)
+  )
+)
+
+(define-public (request-loan-with-referral (amount uint) (duration-blocks uint) (collateral uint) (referral-code (string-ascii 20)))
+  (let (
+    (loan-id (var-get next-loan-id))
+    (interest-rate (calculate-interest-rate tx-sender amount))
+    (current-block stacks-block-height)
+    (referrer (unwrap! (map-get? referral-codes referral-code) ERR-INVALID-REFERRAL-CODE))
+  )
+    (asserts! (not (is-eq referrer tx-sender)) ERR-SELF-REFERRAL)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (asserts! (> duration-blocks u0) ERR-INVALID-AMOUNT)
+    (asserts! (<= amount (var-get total-pool-balance)) ERR-INSUFFICIENT-FUNDS)
+    (asserts! (>= collateral (/ amount u2)) ERR-INSUFFICIENT-FUNDS)
+    
+    (try! (stx-transfer? collateral tx-sender (as-contract tx-sender)))
+    (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+    
+    (map-set loans loan-id {
+      borrower: tx-sender,
+      amount: amount,
+      interest-rate: interest-rate,
+      duration-blocks: duration-blocks,
+      start-block: current-block,
+      repaid: false,
+      collateral: collateral
+    })
+    
+    (map-set loan-repayments loan-id { total-repaid: u0, last-payment-block: current-block })
+    (map-set loan-referrals loan-id referrer)
+    
+    (let ((stats (default-to { total-referrals: u0, successful-referrals: u0 } (map-get? referral-stats referrer))))
+      (map-set referral-stats referrer (merge stats { total-referrals: (+ (get total-referrals stats) u1) }))
+    )
+    
+    (var-set total-pool-balance (- (var-get total-pool-balance) amount))
+    (var-set next-loan-id (+ loan-id u1))
+    (ok { loan-id: loan-id, referrer: referrer })
+  )
+)
+
+(define-public (claim-referral-rewards)
+  (let ((rewards (default-to u0 (map-get? referral-rewards tx-sender))))
+    (asserts! (> rewards u0) ERR-NO-REWARDS)
+    (try! (as-contract (stx-transfer? rewards tx-sender tx-sender)))
+    (map-set referral-rewards tx-sender u0)
+    (ok rewards)
+  )
+)
+
+(define-public (process-referral-reward (loan-id uint))
+  (let (
+    (loan (unwrap! (map-get? loans loan-id) ERR-LOAN-NOT-FOUND))
+    (referrer (unwrap! (map-get? loan-referrals loan-id) ERR-INVALID-REFERRAL-CODE))
+    (reward-amount (/ (* (get amount loan) REFERRAL-REWARD-RATE) u10000))
+  )
+    (asserts! (get repaid loan) ERR-ALREADY-REPAID)
+    (let (
+      (current-rewards (default-to u0 (map-get? referral-rewards referrer)))
+      (stats (default-to { total-referrals: u0, successful-referrals: u0 } (map-get? referral-stats referrer)))
+    )
+      (map-set referral-rewards referrer (+ current-rewards reward-amount))
+      (map-set referral-stats referrer (merge stats { successful-referrals: (+ (get successful-referrals stats) u1) }))
+      (ok reward-amount)
+    )
+  )
+)
+
+(define-read-only (get-referral-code (user principal))
+  (map-get? user-referral-code user)
+)
+
+(define-read-only (get-referral-rewards (user principal))
+  (default-to u0 (map-get? referral-rewards user))
+)
+
+(define-read-only (get-referral-stats (user principal))
+  (map-get? referral-stats user)
+)
+
+(define-read-only (get-loan-referrer (loan-id uint))
+  (map-get? loan-referrals loan-id)
 )
